@@ -29,6 +29,21 @@ GDL=~/local-skills/game-dev-loop/bin/gdl     # or wherever this repo is checked 
 $GDL --game GAME triage                      # every command takes --game GAME (or --config PATH)
 ```
 
+Three more tools from the owner's `session-tools` (installed in `~/.local/bin`) do the GitHub chores
+the loop used to do by hand; use them instead of poll loops, merge checklists or hand-typed
+sign-offs:
+- **`pr-wait REPO N`** blocks until every check on the PR head is terminal and prints one verdict
+  (`PASS`, `FAIL`, `BILLING` with the localci command to run, `NO-CHECKS`, `TIMEOUT`).
+- **`pr-land REPO N --branch B [--sha S]`** merges only when the PR is open, its head branch is `B`,
+  and every check is `pass`/`skipping` (or localci passed on a billing-blocked repo), always with
+  `--match-head-commit`. It never decides merge *authority*: this loop decides that first.
+- **`gh-post <gh pr create|pr comment|issue create|issue comment …> --body-file F`** posts prose
+  under the owner's identity: it refuses first-person bodies and appends the sign-off and the
+  Claude Code attribution when missing (`--check` prints the finished body and posts nothing).
+
+Where they are not installed, `gdl signoff` + plain `gh … --body-file`, `gh pr checks --watch` and
+`gdl gate`'s printed merge command do the same jobs.
+
 **Identity:** the game's `## Identity` note. In every game it includes: never break a player's save,
 never move a pinned fingerprint or golden output without saying why in the same PR, never merge with
 a check red, pending or skipped, never cut a release without the owner's OK, never write a design
@@ -96,7 +111,7 @@ blocking condition, instead of rediscovering it at the merge gate every cycle.
 **Stale-open issues.** For each issue the report says a commit closed, confirm the commit really
 resolves it, post the closing comment with `--body-file`, then close without `--comment`:
 ```bash
-gh issue comment <number> -R REPO --body-file <absolute-path-to-scratch-file>
+gh-post issue comment <number> -R REPO --body-file <absolute-path-to-scratch-file>
 gh issue close <number> -R REPO
 ```
 
@@ -247,9 +262,9 @@ git push -u origin <type>/<short-description>
 Then, in a **separate** Bash call:
 ```bash
 $GDL --game GAME scratch pr-body                    # the path to Write the body to
-$GDL --game GAME signoff <that-absolute-path>       # signed, passive voice
 $GDL --game GAME privacy <that-absolute-path>       # repos named are public; no banned terms
-gh pr create -R REPO --base BASE --title "..." --body-file <that-absolute-path>
+gh-post pr create -R REPO --base BASE --head <type>/<short-description> --title "..." --body-file <that-absolute-path>
+# gh-post refuses first person and appends the sign-off + attribution; without it: gdl signoff, then gh pr create
 ```
 
 PR body: summary bullets (what changed and why), test plan checklist (with the `gdl anchor` evidence),
@@ -274,8 +289,8 @@ RESEARCH.md §1, §5). **There is no other reviewer: never request or wait for a
 
 1. **Wait for CI**, then run the gate:
    ```bash
-   gh pr checks <number> -R REPO --watch
-   $GDL --game GAME gate <number> --branch <type>/<short-description>
+   pr-wait REPO <number>                                          # one verdict once every check is terminal
+   $GDL --game GAME gate <number> --branch <type>/<short-description>   # + required checks present, base is BASE
    ```
    `gdl gate` passes only when the PR is open, not a draft, not conflicting, targets `BASE`, its head
    branch is the one named, every check bucket is `pass` or `skipping`, and every `[checks] required`
@@ -348,8 +363,8 @@ RESEARCH.md §1, §5). **There is no other reviewer: never request or wait for a
 
 5. **Post the self-review as a plain PR comment** (a formal review API call is blocked as
    misrepresenting independence): Write the body (rubric lines, a one-line summary, the sign-off) to
-   the `gdl scratch self-review` path, run `gdl signoff` on it, then
-   `gh pr comment <number> -R REPO --body-file <that-path>`. Inline comments only on lines inside the
+   the `gdl scratch self-review` path, then
+   `gh-post pr comment <number> -R REPO --body-file <that-path>`. Inline comments only on lines inside the
    diff (others are `HTTP 422`; fold them into the body).
 
 6. **One intrinsic-critique pass per PR.** Only an external signal (a human comment, a CI failure)
@@ -415,8 +430,10 @@ an UNVERIFIED anchor.
 **Merge only on the gate, immediately before merging:**
 ```bash
 $GDL --game GAME gate <number> --branch <type>/<short-description>
-# GATE PASS prints the merge command, pinned to the head SHA it checked:
-gh pr merge <number> -R REPO --squash --delete-branch --match-head-commit <sha>
+# merge authority for this game is decided above (dnam clear, anchor verified, owner grants);
+# pr-land then checks the mechanics again and merges pinned to the head SHA gdl gate printed:
+pr-land REPO <number> --branch <type>/<short-description> --sha <sha>
+# without session-tools: the gh pr merge … --match-head-commit command GATE PASS printed
 git checkout BASE && git pull
 ```
 Never `--admin`. On a repo with no autonomous merge path (protected base requiring approval, auto-merge
