@@ -1,0 +1,876 @@
+#!/usr/bin/env python3
+"""gdl: the deterministic half of the game dev loop.
+
+Every step of a dev-loop cycle that has one right answer lives here, so the
+skill (an LLM) and a person at a terminal run exactly the same checks:
+
+    gdl --game sisyphus resolve          where the game's checkout is (cloning it if needed)
+    gdl --game sisyphus triage           open PRs, open issues, structurally-red workflows,
+                                         a stuck TEMP: revert, issues the log says are done
+    gdl --game sisyphus anchor [NAME..]  run the local build/test anchor and check its output
+    gdl --game sisyphus hazards          forbidden patterns in the lines this branch adds
+    gdl --game sisyphus pins             pinned values (fingerprints, golden files) moved?
+    gdl --game sisyphus dnam             do-not-auto-merge paths and lines this branch touches
+    gdl --game sisyphus docs             relative links and images in the docs resolve
+    gdl --game sisyphus version          the version sources agree
+    gdl --game sisyphus privacy FILE..   repos named in public text are public; no banned terms
+    gdl --game sisyphus signoff FILE     a PR/issue/comment body is signed and in passive voice
+    gdl --game sisyphus gate PR [--branch B]   the merge gate: every check pass/skipping
+    gdl --game sisyphus deploy-watch     after a merge: did the deploy run on the base branch pass?
+    gdl --game sisyphus scratch KIND     a unique scratch-file path for this repo and branch
+    gdl validate [CONFIG..]              check config files (all bundled ones by default)
+    gdl games                            list the bundled game configs
+
+A game is described by an INI file: configs/<game>.ini next to this script, or
+any path given with --config. A game repo may also carry .claude/dev-loop.ini,
+which wins over the bundled file when it exists. See README.md for every key.
+
+Exit status: 0 pass, 1 a check failed, 2 usage or config error.
+Standard library only; Python 3.8+; needs git and (for GitHub steps) gh.
+"""
+
+import configparser
+import fnmatch
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from typing import Dict, List, Optional, Tuple
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+ROOT = os.path.dirname(HERE)
+CONFIG_DIR = os.path.join(ROOT, "configs")
+
+SIGNOFF = "drafted by Claude on behalf of Daniel Stephenson"
+UNIVERSAL_DNAM_GLOBS = [".github/workflows/*", "security/*", "*/security/*"]
+DNAM_DELETED_LINES = 50
+DEFAULT_OWNERS = ["dmccoystephenson", "Preponderous-Software", "Stephenson-Software", "Dans-Plugins",
+                  "kingdom-community", "Primordial-Rise"]
+# Banned terms are private: one per line in $GDL_PRIVACY_TERMS or ~/.config/gdl/privacy-terms.txt,
+# plus [privacy] terms in a config. None are bundled here.
+PRIVACY_TERMS_FILE = os.environ.get("GDL_PRIVACY_TERMS") or os.path.expanduser("~/.config/gdl/privacy-terms.txt")
+
+
+def private_terms() -> List[str]:
+    try:
+        with open(PRIVACY_TERMS_FILE, encoding="utf-8") as f:
+            return [l.strip() for l in f if l.strip() and not l.startswith("#")]
+    except OSError:
+        return []
+FIRST_PERSON = re.compile(r"(^|[\s(\"'])(I|I'm|I've|I'll|I'd|my|me|we|We|our|Our)(?=[\s,.;:!?)'\"]|$)")
+
+
+class UsageError(Exception):
+    pass
+
+
+# --------------------------------------------------------------------------- config
+
+def _list(value: str, words: bool = False) -> List[str]:
+    """An INI value as a list: one item per line, or (words=True) per whitespace-separated word."""
+    lines = [l.strip() for l in (value or "").splitlines() if l.strip()]
+    if words:
+        return [w for l in lines for w in l.split()]
+    return lines
+
+
+class Game:
+    """One game's config, with the defaults filled in."""
+
+    REQUIRED = [("game", "name"), ("game", "repo"), ("game", "base"), ("game", "skill_repo")]
+
+    def __init__(self, path: str):
+        self.path = path
+        cp = configparser.RawConfigParser(inline_comment_prefixes=(";",), strict=True)
+        cp.optionxform = str  # keep anchor/pin names as written
+        with open(path, encoding="utf-8") as f:
+            cp.read_file(f)
+        self.cp = cp
+        for sec, key in self.REQUIRED:
+            if not cp.has_option(sec, key):
+                raise UsageError("%s: missing [%s] %s" % (path, sec, key))
+        g = cp["game"]
+        self.slug = os.path.splitext(os.path.basename(path))[0]
+        self.name = g["name"]
+        self.repo = g["repo"]
+        self.base = g["base"]
+        self.skill_repo = g["skill_repo"]
+        self.dir = os.path.expanduser(g.get("dir", "~/" + self.repo.split("/")[1]))
+        self.dir_env = g.get("dir_env", re.sub(r"[^A-Z0-9]", "_", self.slug.upper()) + "_DIR")
+        self.merge_method = g.get("merge_method", "squash")
+        self.closes_auto = g.get("closes_auto", "true").lower() == "true"
+
+    def section(self, name: str) -> Dict[str, str]:
+        return dict(self.cp[name]) if self.cp.has_section(name) else {}
+
+    def get(self, sec: str, key: str, default: str = "") -> str:
+        return self.cp.get(sec, key) if self.cp.has_option(sec, key) else default
+
+    def required_checks(self) -> List[str]:
+        return _list(self.get("checks", "required"))
+
+    def ordered(self, sec: str) -> List[Tuple[str, str]]:
+        return list(self.cp[sec].items()) if self.cp.has_section(sec) else []
+
+
+def bundled_configs() -> List[str]:
+    if not os.path.isdir(CONFIG_DIR):
+        return []
+    return sorted(os.path.join(CONFIG_DIR, f) for f in os.listdir(CONFIG_DIR) if f.endswith(".ini"))
+
+
+def load_game(name: Optional[str], path: Optional[str]) -> Game:
+    if path:
+        return Game(path)
+    if not name:
+        name = os.environ.get("GDL_GAME")
+    if not name:
+        raise UsageError("no game: pass --game NAME or --config PATH (or set GDL_GAME); games: "
+                         + ", ".join(os.path.basename(p)[:-4] for p in bundled_configs()))
+    bundled = os.path.join(CONFIG_DIR, name + ".ini")
+    if not os.path.isfile(bundled):
+        raise UsageError("no config %s" % bundled)
+    game = Game(bundled)
+    # A game repo's own .claude/dev-loop.ini wins when it exists.
+    root = find_root(game, clone=False)
+    if root:
+        local = os.path.join(root, ".claude", "dev-loop.ini")
+        if os.path.isfile(local):
+            return Game(local)
+    return game
+
+
+# --------------------------------------------------------------------------- helpers
+
+def run(cmd: List[str], cwd: Optional[str] = None, check: bool = False) -> Tuple[int, str]:
+    p = subprocess.run(cmd, cwd=cwd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, universal_newlines=True)
+    if check and p.returncode != 0:
+        raise UsageError("%s failed (%d):\n%s" % (" ".join(cmd), p.returncode, p.stdout.strip()))
+    return p.returncode, p.stdout
+
+
+def gh_json(args: List[str]):
+    code, out = run(["gh"] + args)
+    if code != 0:
+        raise UsageError("gh %s failed:\n%s" % (" ".join(args), out.strip()))
+    return json.loads(out or "null")
+
+
+def origin_matches(path: str, repo: str) -> bool:
+    code, out = run(["git", "-C", path, "remote", "get-url", "origin"])
+    if code != 0:
+        return False
+    url = out.strip().lower().rstrip("/")
+    if url.endswith(".git"):
+        url = url[:-4]
+    return url.endswith("/" + repo.lower()) or url.endswith(":" + repo.lower())
+
+
+def find_root(game: Game, clone: bool = True) -> Optional[str]:
+    """$<DIR_ENV> > configured dir > a clean clone of the repo under ~ > a fresh clone."""
+    env = os.environ.get(game.dir_env)
+    if env and os.path.isdir(env):
+        return env
+    if os.path.isdir(game.dir) and origin_matches(game.dir, game.repo):
+        return game.dir
+    home = os.path.expanduser("~")
+    found = None
+    candidates = []
+    for parent in [os.path.join(home, "local-skills"), home]:
+        if not os.path.isdir(parent):
+            continue
+        for d in sorted(os.listdir(parent)):
+            candidates.append(os.path.join(parent, d))
+            sub = os.path.join(parent, d)
+            if parent == home and os.path.isdir(sub) and not d.startswith("."):
+                try:
+                    candidates.extend(os.path.join(sub, e) for e in sorted(os.listdir(sub)))
+                except OSError:
+                    pass
+    for d in candidates:
+        if d.startswith("/mnt/") or not os.path.isdir(os.path.join(d, ".git")):
+            continue
+        if not origin_matches(d, game.repo):
+            continue
+        found = found or d
+        code, out = run(["git", "-C", d, "status", "--porcelain"])
+        if code == 0 and not out.strip():
+            return d
+    if found:
+        return found
+    if not clone:
+        return None
+    dest = os.path.join(home, game.repo.split("/")[1])
+    run(["git", "clone", "https://github.com/%s.git" % game.repo, dest], check=True)
+    return dest
+
+
+def here_root(game: Game) -> str:
+    """The checkout to inspect: the current directory if it is the game, else the resolved one."""
+    code, top = run(["git", "rev-parse", "--show-toplevel"])
+    if code == 0 and origin_matches(top.strip(), game.repo):
+        return top.strip()
+    root = find_root(game, clone=False)
+    if not root:
+        raise UsageError("no checkout of %s found; run gdl resolve" % game.repo)
+    return root
+
+
+def merge_base(root: str, base: str, ref: Optional[str]) -> str:
+    ref = ref or "origin/" + base
+    code, out = run(["git", "merge-base", "HEAD", ref], cwd=root)
+    if code != 0:
+        raise UsageError("no merge base with %s (git fetch origin first?)" % ref)
+    return out.strip()
+
+
+def changed_files(root: str, mb: str) -> List[str]:
+    _, out = run(["git", "diff", "--name-only", mb, "HEAD"], cwd=root)
+    return [l for l in out.splitlines() if l]
+
+
+def added_lines(root: str, mb: str, paths: Optional[List[str]] = None) -> List[Tuple[str, str]]:
+    """(file, line) for every line this branch adds."""
+    cmd = ["git", "diff", "-U0", mb, "HEAD"]
+    if paths:
+        cmd += ["--"] + paths
+    _, out = run(cmd, cwd=root)
+    res, cur = [], None
+    for l in out.splitlines():
+        if l.startswith("+++ "):
+            cur = l[6:] if l.startswith("+++ b/") else None
+        elif l.startswith("+") and not l.startswith("+++") and cur:
+            res.append((cur, l[1:]))
+    return res
+
+
+def changed_lines(root: str, mb: str) -> List[Tuple[str, str]]:
+    """(file, line) for every line this branch adds or removes."""
+    _, out = run(["git", "diff", "-U0", mb, "HEAD"], cwd=root)
+    res, cur = [], None
+    for l in out.splitlines():
+        if l.startswith("--- ") or l.startswith("+++ "):
+            if l.startswith("+++ b/"):
+                cur = l[6:]
+            elif l.startswith("--- a/"):
+                cur = l[6:]
+            continue
+        if (l.startswith("+") or l.startswith("-")) and cur:
+            res.append((cur, l[1:]))
+    return res
+
+
+def glob_match(path: str, pattern: str) -> bool:
+    if pattern.endswith("/**"):
+        return path.startswith(pattern[:-3] + "/")
+    return fnmatch.fnmatch(path, pattern)
+
+
+# --------------------------------------------------------------------------- commands
+
+def cmd_resolve(game: Game, args: List[str]) -> int:
+    print(find_root(game))
+    return 0
+
+
+def cmd_games(_game, args: List[str]) -> int:
+    for p in bundled_configs():
+        g = Game(p)
+        print("%-16s %-40s base=%s" % (g.slug, g.repo, g.base))
+    return 0
+
+
+def cmd_validate(_game, args: List[str]) -> int:
+    paths = args or bundled_configs()
+    bad = 0
+    for p in paths:
+        try:
+            g = Game(p)
+            problems = validate_game(g)
+        except (UsageError, configparser.Error, OSError) as e:
+            problems = [str(e)]
+        for pr in problems:
+            print("%s: %s" % (p, pr))
+        bad += bool(problems)
+        if not problems:
+            print("%s: ok" % p)
+    return 1 if bad else 0
+
+
+KNOWN = {
+    "game": {"name", "repo", "base", "skill_repo", "dir", "dir_env", "merge_method", "closes_auto", "branch_types"},
+    "checks": {"required"},
+    "deploy": {"on_merge", "workflow", "url"},
+    "dnam": {"paths", "diff_patterns"},
+    "docs": {"files"},
+    "version": {"sources", "changelog"},
+    "privacy": {"terms", "owners"},
+}
+
+
+def validate_game(g: Game) -> List[str]:
+    problems = []
+    if not re.match(r"^[\w.-]+/[\w.-]+$", g.repo):
+        problems.append("[game] repo must be OWNER/NAME")
+    if g.merge_method not in ("squash", "merge", "rebase"):
+        problems.append("[game] merge_method must be squash, merge or rebase")
+    for sec in g.cp.sections():
+        if sec in KNOWN:
+            for key in g.cp[sec]:
+                if key not in KNOWN[sec]:
+                    problems.append("unknown key [%s] %s" % (sec, key))
+        elif sec not in ("anchor", "anchor.expect", "anchor.when", "pins", "hazards"):
+            problems.append("unknown section [%s]" % sec)
+    anchors = dict(g.ordered("anchor"))
+    for sec in ("anchor.expect", "anchor.when"):
+        for k, _ in g.ordered(sec):
+            if k not in anchors:
+                problems.append("[%s] %s names no [anchor] step" % (sec, k))
+    for name, v in g.ordered("anchor.expect"):
+        for rx in _list(v):
+            try:
+                re.compile(rx)
+            except re.error as e:
+                problems.append("[anchor.expect] %s: bad regex %r: %s" % (name, rx, e))
+    for name, v in g.ordered("pins"):
+        if "|" in v:
+            try:
+                if re.compile(v.split("|", 1)[1]).groups != 1:
+                    problems.append("[pins] %s: the regex needs exactly one group" % name)
+            except re.error as e:
+                problems.append("[pins] %s: %s" % (name, e))
+    for name, v in g.ordered("hazards"):
+        if "|" not in v:
+            problems.append("[hazards] %s: want GLOB[,GLOB..]|REGEX" % name)
+        else:
+            try:
+                re.compile(v.split("|", 1)[1])
+            except re.error as e:
+                problems.append("[hazards] %s: %s" % (name, e))
+    for src in _list(g.get("version", "sources")):
+        if ":" not in src:
+            problems.append("[version] source %r: want PATH:REGEX" % src)
+        else:
+            try:
+                if re.compile(src.split(":", 1)[1]).groups != 1:
+                    problems.append("[version] %r: the regex needs exactly one group" % src)
+            except re.error as e:
+                problems.append("[version] %r: %s" % (src, e))
+    for rx in _list(g.get("dnam", "diff_patterns")):
+        try:
+            re.compile(rx)
+        except re.error as e:
+            problems.append("[dnam] diff pattern %r: %s" % (rx, e))
+    return problems
+
+
+def open_prs(game: Game) -> list:
+    return gh_json(["pr", "list", "-R", game.repo, "--state", "open", "--json",
+                    "number,title,headRefName,author,isDraft,mergeable,headRefOid,baseRefName"])
+
+
+def cmd_triage(game: Game, args: List[str]) -> int:
+    """Everything Phase 1 needs to decide, as facts."""
+    as_json = "--json" in args
+    report = {"repo": game.repo, "base": game.base}
+    prs = open_prs(game)
+    for pr in prs:
+        commit = gh_json(["api", "repos/%s/commits/%s" % (game.repo, pr["headRefOid"])])
+        msg = commit["commit"]["message"]
+        pr["head_message"] = msg.splitlines()[0] if msg else ""
+        pr["stuck_temp_revert"] = msg.startswith("TEMP:")
+        pr["checks"] = pr_check_summary(game, pr["number"])
+        comments = gh_json(["api", "repos/%s/issues/%d/comments" % (game.repo, pr["number"]), "--paginate"])
+        pr["self_review_posted"] = any("Self-review" in (c.get("body") or "") and SIGNOFF in (c.get("body") or "")
+                                       for c in comments)
+    report["open_prs"] = prs
+    issues = gh_json(["issue", "list", "-R", game.repo, "--state", "open", "--limit", "200",
+                      "--json", "number,title,labels,author"])
+    report["open_issues"] = issues
+    # Issues a merged commit on the base branch names, still open: candidates to close.
+    commits = gh_json(["api", "repos/%s/commits?sha=%s&per_page=50" % (game.repo, game.base)])
+    report["recent_commits"] = [c["sha"][:7] + " " + c["commit"]["message"].splitlines()[0] for c in commits[:10]]
+    open_numbers = {i["number"] for i in issues}
+    stale = {}
+    for c in commits:
+        for m in re.finditer(r"(?i)\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s+#(\d+)", c["commit"]["message"]):
+            n = int(m.group(1))
+            if n in open_numbers:
+                stale[n] = c["sha"][:7]
+    report["stale_open_issues"] = [{"number": n, "closed_by_commit": s} for n, s in sorted(stale.items())]
+    report["structurally_red"] = structurally_red(game)
+    if as_json:
+        print(json.dumps(report, indent=2))
+        return 0
+    print("repo %s (base %s)" % (game.repo, game.base))
+    print("\nopen PRs: %d" % len(prs))
+    for pr in prs:
+        print("  #%d %s [%s] by %s%s%s checks=%s self-review=%s" % (
+            pr["number"], pr["title"], pr["headRefName"], pr["author"]["login"],
+            " DRAFT" if pr["isDraft"] else "", " CONFLICTING" if pr["mergeable"] == "CONFLICTING" else "",
+            pr["checks"]["verdict"], "yes" if pr["self_review_posted"] else "no"))
+        if pr["stuck_temp_revert"]:
+            print("    STUCK MID-REVERT: head is %r -- restore the verified SHA it names" % pr["head_message"])
+    print("\nopen issues: %d" % len(issues))
+    for i in issues:
+        print("  #%d %s" % (i["number"], i["title"]))
+    if stale:
+        print("\nopen issues a commit on %s says it closed (verify, then close):" % game.base)
+        for s in report["stale_open_issues"]:
+            print("  #%d (commit %s)" % (s["number"], s["closed_by_commit"]))
+    print("\nrecent commits on %s:" % game.base)
+    for c in report["recent_commits"]:
+        print("  " + c)
+    if report["structurally_red"]:
+        print("\nSTRUCTURALLY RED (no successful run on %s in the last 50):" % game.base)
+        for w in report["structurally_red"]:
+            print("  %s" % w)
+    else:
+        print("\nno structurally-red workflow on %s" % game.base)
+    return 0
+
+
+def structurally_red(game: Game) -> List[str]:
+    workflows = gh_json(["api", "repos/%s/actions/workflows" % game.repo]).get("workflows", [])
+    red = []
+    for w in workflows:
+        if w.get("state") != "active":
+            continue
+        runs = gh_json(["api", "repos/%s/actions/workflows/%d/runs?branch=%s&per_page=50"
+                        % (game.repo, w["id"], game.base)]).get("workflow_runs", [])
+        done = [r for r in runs if r.get("status") == "completed"]
+        if done and not any(r.get("conclusion") == "success" for r in done):
+            red.append(os.path.basename(w["path"]))
+    return red
+
+
+def pr_check_summary(game: Game, number: int) -> dict:
+    code, out = run(["gh", "pr", "checks", str(number), "-R", game.repo, "--json", "name,bucket,state"])
+    try:
+        checks = json.loads(out) if out.strip().startswith("[") else []
+    except ValueError:
+        checks = []
+    return evaluate_checks(checks, game.required_checks())
+
+
+def evaluate_checks(checks: List[dict], required: List[str]) -> dict:
+    """The merge gate over `gh pr checks --json name,bucket`: every bucket pass or skipping,
+    and every required check present and passing (a skipped required check is not a pass)."""
+    bad = [c for c in checks if c.get("bucket") not in ("pass", "skipping")]
+    by_name = {}
+    for c in checks:
+        by_name.setdefault(c["name"], []).append(c.get("bucket"))
+    missing = [r for r in required if r not in by_name]
+    not_passed = [r for r in required if r in by_name and "pass" not in by_name[r]]
+    ok = bool(checks) and not bad and not missing and not not_passed
+    return {"verdict": "PASS" if ok else "FAIL", "checks": len(checks),
+            "failing_or_pending": ["%s (%s)" % (c["name"], c.get("bucket")) for c in bad],
+            "required_missing": missing, "required_not_passed": not_passed}
+
+
+def cmd_gate(game: Game, args: List[str]) -> int:
+    if not args:
+        raise UsageError("usage: gdl gate PR [--branch EXPECTED_HEAD_BRANCH]")
+    number = int(args[0])
+    branch = args[args.index("--branch") + 1] if "--branch" in args else None
+    pr = gh_json(["pr", "view", str(number), "-R", game.repo, "--json",
+                  "state,isDraft,mergeable,headRefName,headRefOid,baseRefName"])
+    problems = []
+    if pr["state"] != "OPEN":
+        problems.append("state is %s" % pr["state"])
+    if pr["isDraft"]:
+        problems.append("draft")
+    if pr["mergeable"] == "CONFLICTING":
+        problems.append("conflicts with %s" % pr["baseRefName"])
+    if pr["baseRefName"] != game.base:
+        problems.append("base is %s, the loop targets %s" % (pr["baseRefName"], game.base))
+    if branch and pr["headRefName"] != branch:
+        problems.append("head branch is %s, expected %s (never merge from memory)" % (pr["headRefName"], branch))
+    summary = pr_check_summary(game, number)
+    if summary["verdict"] != "PASS":
+        if not summary["checks"]:
+            problems.append("no checks reported")
+        problems += ["check not green: " + c for c in summary["failing_or_pending"]]
+        problems += ["required check missing: " + c for c in summary["required_missing"]]
+        problems += ["required check did not pass: " + c for c in summary["required_not_passed"]]
+    print("PR #%d head %s %s" % (number, pr["headRefName"], pr["headRefOid"]))
+    print("checks: %d, required: %s" % (summary["checks"], ", ".join(game.required_checks()) or "(none listed)"))
+    if problems:
+        print("GATE FAIL")
+        for p in problems:
+            print("  - " + p)
+        return 1
+    print("GATE PASS")
+    print("merge: gh pr merge %d -R %s --%s --delete-branch --match-head-commit %s"
+          % (number, game.repo, game.merge_method, pr["headRefOid"]))
+    return 0
+
+
+def cmd_anchor(game: Game, args: List[str]) -> int:
+    """Run the [anchor] steps (all, or the named ones) in the checkout and check [anchor.expect]."""
+    root = here_root(game)
+    steps = game.ordered("anchor")
+    if not steps:
+        print("no [anchor] steps configured: the CI checks on the PR head are the anchor")
+        return 0
+    expects = dict(game.ordered("anchor.expect"))
+    when = dict(game.ordered("anchor.when"))
+    wanted = [a for a in args if not a.startswith("-")]
+    auto = "--changed" in args
+    files = None
+    if auto:
+        files = changed_files(root, merge_base(root, game.base, None))
+    logdir = tempfile.mkdtemp(prefix="gdl-anchor-%s-" % game.slug)
+    failed = 0
+    for name, command in steps:
+        if wanted and name not in wanted:
+            continue
+        if auto and name in when and not any(glob_match(f, g) for f in files for g in _list(when[name], True)):
+            print("SKIP %s (no changed file matches %s)" % (name, " ".join(_list(when[name], True))))
+            continue
+        log = os.path.join(logdir, name + ".log")
+        print("RUN  %s: %s" % (name, command))
+        with open(log, "w") as f:
+            code = subprocess.run(["bash", "-c", command], cwd=root, stdout=f, stderr=subprocess.STDOUT).returncode
+        with open(log, encoding="utf-8", errors="replace") as f:
+            out = f.read()
+        problems = []
+        if code != 0:
+            problems.append("exit %d" % code)
+        evidence = []
+        for rx in _list(expects.get(name, "")):
+            m = re.search(rx, out, re.M)
+            if m:
+                evidence.append(m.group(0).strip())
+            else:
+                problems.append("output lacks /%s/" % rx)
+        if not out.strip():
+            problems.append("printed nothing (a silent green verifies nothing)")
+        if problems:
+            failed += 1
+            print("FAIL %s: %s (log %s)" % (name, "; ".join(problems), log))
+            print("  " + "\n  ".join(out.strip().splitlines()[-15:]))
+        else:
+            print("PASS %s%s" % (name, (": " + " | ".join(evidence)) if evidence else ""))
+    print("ANCHOR %s (logs in %s)" % ("FAIL" if failed else "PASS", logdir))
+    return 1 if failed else 0
+
+
+def cmd_hazards(game: Game, args: List[str]) -> int:
+    """[hazards] NAME = GLOB[,GLOB..]|REGEX : REGEX must not match a line this branch adds under GLOB."""
+    root = here_root(game)
+    mb = merge_base(root, game.base, _opt(args, "--base"))
+    adds = added_lines(root, mb)
+    hits = 0
+    for name, spec in game.ordered("hazards"):
+        globs, rx = spec.split("|", 1)
+        pat = re.compile(rx)
+        for f, line in adds:
+            if any(glob_match(f, g.strip()) for g in globs.split(",")) and pat.search(line):
+                hits += 1
+                print("HAZARD %s: %s: %s" % (name, f, line.strip()))
+    print("HAZARDS %s" % ("FOUND %d" % hits if hits else "none"))
+    return 1 if hits else 0
+
+
+def read_at(root: str, ref: str, path: str) -> Optional[str]:
+    code, out = run(["git", "show", "%s:%s" % (ref, path)], cwd=root)
+    return out if code == 0 else None
+
+
+def cmd_pins(game: Game, args: List[str]) -> int:
+    """Report whether each pinned value (PATH|REGEX) or pinned file set (GLOB) moved on this branch.
+    Moving is not a failure by itself; the PR must then say why. Exit 1 if any moved."""
+    root = here_root(game)
+    mb = merge_base(root, game.base, _opt(args, "--base"))
+    files = changed_files(root, mb)
+    moved = 0
+    for name, spec in game.ordered("pins"):
+        if "|" in spec:
+            path, rx = spec.split("|", 1)
+            old, new = read_at(root, mb, path), read_at(root, "HEAD", path)
+            o = re.search(rx, old or "", re.M)
+            n = re.search(rx, new or "", re.M)
+            ov, nv = (o.group(1) if o else None), (n.group(1) if n else None)
+            if ov != nv:
+                moved += 1
+                print("MOVED %s: %s -> %s (%s)" % (name, ov, nv, path))
+            else:
+                print("same  %s: %s" % (name, nv))
+        else:
+            hit = [f for f in files if any(glob_match(f, g) for g in _list(spec, True))]
+            if hit:
+                moved += 1
+                print("MOVED %s: %s" % (name, ", ".join(hit)))
+            else:
+                print("same  %s" % name)
+    return 1 if moved else 0
+
+
+def cmd_dnam(game: Game, args: List[str]) -> int:
+    """Do-not-auto-merge: universal paths, the game's paths, >50 deleted lines in one file,
+    and the game's diff_patterns on any added or removed line."""
+    root = here_root(game)
+    mb = merge_base(root, game.base, _opt(args, "--base"))
+    files = changed_files(root, mb)
+    hits = []
+    globs = UNIVERSAL_DNAM_GLOBS + _list(game.get("dnam", "paths"), True)
+    for f in files:
+        for g in globs:
+            if glob_match(f, g):
+                hits.append("path %s matches %s" % (f, g))
+                break
+    _, out = run(["git", "diff", "--numstat", mb, "HEAD"], cwd=root)
+    for l in out.splitlines():
+        parts = l.split("\t")
+        if len(parts) == 3 and parts[1].isdigit() and int(parts[1]) > DNAM_DELETED_LINES:
+            hits.append("%s deletes %s lines (> %d)" % (parts[2], parts[1], DNAM_DELETED_LINES))
+    for rx in _list(game.get("dnam", "diff_patterns")):
+        pat = re.compile(rx)
+        for f, line in changed_lines(root, mb):
+            if pat.search(line):
+                hits.append("%s changes a line matching /%s/: %s" % (f, rx, line.strip()[:120]))
+                break
+    if hits:
+        print("DO-NOT-AUTO-MERGE (hand to the owner):")
+        for h in hits:
+            print("  - " + h)
+        return 1
+    print("DNAM clear (%d files checked)" % len(files))
+    return 0
+
+
+LINK = re.compile(r"!?\[[^\]]*\]\(([^)\s]+)(?:\s+\"[^\"]*\")?\)|<img [^>]*src=\"([^\"]+)\"")
+
+
+def check_links(root: str, files: List[str]) -> List[str]:
+    problems = []
+    for rel in files:
+        path = os.path.join(root, rel)
+        if not os.path.isfile(path):
+            problems.append("%s: listed in [docs] files but missing" % rel)
+            continue
+        with open(path, encoding="utf-8", errors="replace") as f:
+            text = f.read()
+        text = re.sub(r"```.*?```", "", text, flags=re.S)
+        for m in LINK.finditer(text):
+            target = m.group(1) or m.group(2)
+            if re.match(r"^[a-z][a-z0-9+.-]*:", target, re.I) or target.startswith("#"):
+                continue
+            target = target.split("#", 1)[0].split("?", 1)[0]
+            if not target:
+                continue
+            full = os.path.normpath(os.path.join(root, target.lstrip("/")) if target.startswith("/")
+                                    else os.path.join(os.path.dirname(path), target))
+            if not os.path.exists(full):
+                problems.append("%s: broken link %s" % (rel, target))
+    return problems
+
+
+def cmd_docs(game: Game, args: List[str]) -> int:
+    root = here_root(game)
+    files = _list(game.get("docs", "files"), True) or ["README.md"]
+    problems = check_links(root, files)
+    for p in problems:
+        print("BROKEN " + p)
+    print("DOCS %s (%d files)" % ("FAIL" if problems else "PASS", len(files)))
+    return 1 if problems else 0
+
+
+def version_values(root: str, sources: List[str]) -> List[Tuple[str, Optional[str]]]:
+    vals = []
+    for src in sources:
+        path, rx = src.split(":", 1)
+        full = os.path.join(root, path)
+        value = None
+        if os.path.isfile(full):
+            with open(full, encoding="utf-8", errors="replace") as f:
+                m = re.search(rx, f.read(), re.M)
+            value = m.group(1) if m else None
+        vals.append((path, value))
+    return vals
+
+
+def normalise_version(v: str) -> str:
+    return re.sub(r"[-+.]?(snapshot|dev\d*|SNAPSHOT)$", "", v.strip().lstrip("v"), flags=re.I)
+
+
+def cmd_version(game: Game, args: List[str]) -> int:
+    root = here_root(game)
+    sources = _list(game.get("version", "sources"))
+    if not sources:
+        print("no [version] sources configured")
+        return 0
+    vals = version_values(root, sources)
+    problems = []
+    for path, v in vals:
+        print("%-40s %s" % (path, v))
+        if v is None:
+            problems.append("%s: no version found" % path)
+    distinct = {normalise_version(v) for _, v in vals if v}
+    if len(distinct) > 1:
+        problems.append("the sources disagree: %s" % ", ".join(sorted(distinct)))
+    changelog = game.get("version", "changelog")
+    if changelog and vals and vals[0][1]:
+        full = os.path.join(root, changelog)
+        if os.path.isfile(full):
+            with open(full, encoding="utf-8") as f:
+                heads = re.findall(r"^##\s*\[?v?([0-9][^\]\s]*)", f.read(), re.M)
+            print("%-40s %s" % (changelog + " (latest)", heads[0] if heads else None))
+        else:
+            problems.append("%s missing" % changelog)
+    for p in problems:
+        print("VERSION " + p)
+    print("VERSION %s" % ("FAIL" if problems else "PASS"))
+    return 1 if problems else 0
+
+
+def repo_mentions(text: str, owners: List[str]) -> List[str]:
+    """OWNER/REPO names in text: any github.com URL, and bare OWNER/REPO for the listed owners."""
+    found = [m.group(1) + "/" + m.group(2) for m in re.finditer(r"github\.com/([A-Za-z0-9-]+)/([A-Za-z0-9._-]+)", text)]
+    alt = "|".join(re.escape(o) for o in owners)
+    found += [m.group(1) + "/" + m.group(2)
+              for m in re.finditer(r"(?<![\w/.-])(%s)/([A-Za-z0-9._-]+)" % alt, text, re.I)]
+    out = []
+    for r in found:
+        r = re.sub(r"(\.git)?[.,;:]*$", "", r)
+        if r.split("/")[1] and r not in out:
+            out.append(r)
+    return out
+
+
+def cmd_privacy(game: Game, args: List[str]) -> int:
+    """Every owner/repo named in FILE.. must be public; no banned term may appear."""
+    if not args:
+        raise UsageError("usage: gdl privacy FILE..")
+    terms = [t.lower() for t in _list(game.get("privacy", "terms")) + private_terms()]
+    owners = _list(game.get("privacy", "owners"), True) or DEFAULT_OWNERS
+    problems, checked = [], {}
+    for path in args:
+        with open(path, encoding="utf-8") as f:
+            text = f.read()
+        low = text.lower()
+        for t in terms:
+            if re.search(r"\b%s\b" % re.escape(t), low):
+                problems.append("%s: banned term %r" % (path, t))
+        for repo in repo_mentions(text, owners):
+            if repo not in checked:
+                code, out = run(["gh", "api", "repos/%s" % repo, "-q", ".private"])
+                checked[repo] = out.strip() if code == 0 else "missing"
+            if checked[repo] != "false":
+                problems.append("%s: names %s (private=%s)" % (path, repo, checked[repo]))
+    for repo, v in sorted(checked.items()):
+        print("checked %s private=%s" % (repo, v))
+    for p in problems:
+        print("PRIVACY " + p)
+    print("PRIVACY %s" % ("FAIL" if problems else "PASS"))
+    return 1 if problems else 0
+
+
+def signoff_problems(text: str) -> List[str]:
+    problems = []
+    lines = [l for l in text.rstrip().splitlines()]
+    tail = "\n".join(lines[-8:])
+    if SIGNOFF not in tail:
+        problems.append("the body must end with the sign-off line %r (after a --- rule)" % SIGNOFF)
+    prose = re.sub(r"```.*?```", "", text, flags=re.S)
+    prose = re.sub(r"`[^`]*`", "", prose)
+    for n, line in enumerate(prose.splitlines(), 1):
+        if line.lstrip().startswith(">"):
+            continue
+        m = FIRST_PERSON.search(line)
+        if m:
+            problems.append("line %d is first person (%r): use the passive voice" % (n, m.group(2)))
+    return problems
+
+
+def cmd_signoff(game, args: List[str]) -> int:
+    if not args:
+        raise UsageError("usage: gdl signoff FILE")
+    if not os.path.isabs(args[0]):
+        print("SIGNOFF note: pass gh a LITERAL ABSOLUTE --body-file path; %s is relative" % args[0])
+    with open(args[0], encoding="utf-8") as f:
+        problems = signoff_problems(f.read())
+    for p in problems:
+        print("SIGNOFF " + p)
+    print("SIGNOFF %s" % ("FAIL" if problems else "PASS"))
+    return 1 if problems else 0
+
+
+def cmd_deploy_watch(game: Game, args: List[str]) -> int:
+    workflow = game.get("deploy", "workflow")
+    if game.get("deploy", "on_merge", "false").lower() != "true" or not workflow:
+        print("this game does not deploy on merge")
+        return 0
+    runs = gh_json(["run", "list", "-R", game.repo, "--branch", game.base, "--workflow", workflow,
+                    "--limit", "1", "--json", "databaseId,headSha,status,conclusion,url"])
+    if not runs:
+        print("no %s run on %s" % (workflow, game.base))
+        return 1
+    r = runs[0]
+    if r["status"] != "completed":
+        subprocess.run(["gh", "run", "watch", str(r["databaseId"]), "-R", game.repo, "--exit-status"],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        r = gh_json(["run", "view", str(r["databaseId"]), "-R", game.repo, "--json",
+                     "databaseId,headSha,status,conclusion,url"])
+    print("deploy %s %s on %s: %s %s" % (workflow, r["databaseId"], r["headSha"][:7], r["conclusion"], r["url"]))
+    if game.get("deploy", "url"):
+        print("live: %s" % game.get("deploy", "url"))
+    return 0 if r["conclusion"] == "success" else 1
+
+
+def cmd_scratch(game: Game, args: List[str]) -> int:
+    kind = args[0] if args else "body"
+    code, out = run(["git", "rev-parse", "--abbrev-ref", "HEAD"])
+    branch = out.strip().replace("/", "-") if code == 0 else "nobranch"
+    base = os.environ.get("GDL_SCRATCH") or os.environ.get("CLAUDE_SCRATCHPAD") or tempfile.gettempdir()
+    print(os.path.join(os.path.abspath(base), "%s-%s-%s.md" % (game.slug, branch, kind)))
+    return 0
+
+
+def _opt(args: List[str], name: str) -> Optional[str]:
+    return args[args.index(name) + 1] if name in args and args.index(name) + 1 < len(args) else None
+
+
+COMMANDS = {
+    "resolve": cmd_resolve, "triage": cmd_triage, "anchor": cmd_anchor, "hazards": cmd_hazards,
+    "pins": cmd_pins, "dnam": cmd_dnam, "docs": cmd_docs, "version": cmd_version,
+    "privacy": cmd_privacy, "signoff": cmd_signoff, "gate": cmd_gate, "deploy-watch": cmd_deploy_watch,
+    "scratch": cmd_scratch,
+}
+NO_GAME = {"validate": cmd_validate, "games": cmd_games}
+
+
+def main(argv: List[str]) -> int:
+    args = list(argv)
+    name = path = None
+    if "--game" in args:
+        i = args.index("--game")
+        name = args[i + 1]
+        del args[i:i + 2]
+    if "--config" in args:
+        i = args.index("--config")
+        path = args[i + 1]
+        del args[i:i + 2]
+    if not args or args[0] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0 if args else 2
+    cmd, rest = args[0], args[1:]
+    try:
+        if cmd in NO_GAME:
+            return NO_GAME[cmd](None, rest)
+        if cmd not in COMMANDS:
+            raise UsageError("unknown command %r (gdl --help)" % cmd)
+        if cmd == "signoff" and not (name or path or os.environ.get("GDL_GAME")):
+            return cmd_signoff(None, rest)
+        return COMMANDS[cmd](load_game(name, path), rest)
+    except UsageError as e:
+        print("gdl: %s" % e, file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
